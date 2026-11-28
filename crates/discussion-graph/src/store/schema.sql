@@ -72,5 +72,6 @@ CREATE TABLE IF NOT EXISTS graph_analyses (
     dropped INTEGER NOT NULL,
     downgraded INTEGER NOT NULL,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    revision INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (session_id, kind, subject)
 );

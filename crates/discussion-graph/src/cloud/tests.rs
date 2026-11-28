@@ -894,3 +894,261 @@ fn the_system_prompt_has_no_dd_that_describes_the_meeting() {
         assert!(!line.contains("打ち手は付けない"), "{line}");
     }
 }
+
+/// Utterances `u2` then `u10` (string order differs from input order), one
+/// utterance outside the input, and elements to match against.
+fn related_prompt() -> CloudPrompt {
+    let mut b = Builder::default();
+    b.issue_with("i1", &["p1", "p2"], 1)
+        .say("u2", "ネットワークの遅延が大きい")
+        .say("u10", "ネットワークの話")
+        .say("u3", "遅延が問題になる")
+        .say("u4", "遅延が大きいと困る")
+        .say("u5", "まったく別の話題です")
+        .say("u99", "ネットワークの遅延が大きい問題")
+        .ground("p1", "u2")
+        .ground("p1", "u10")
+        .ground("p1", "u3")
+        .ground("p2", "u4")
+        .ground("p2", "u5");
+    build_conflict_cloud_default(&b.graph, "i1", ["p1", "p2"]).unwrap()
+}
+
+fn related_of(prompt: &CloudPrompt, text: &str) -> Vec<String> {
+    let body = response(json!({"a": element(text)}));
+    validate_cloud(&body, prompt).unwrap().diagram.a.related
+}
+
+#[test]
+fn related_lists_only_input_utterances_best_overlap_first_at_most_three() {
+    let prompt = related_prompt();
+    assert!(!prompt.allowed_uids.iter().any(|uid| uid == "u99"));
+    // u2 shares the most 2-grams, u10 and u3 and u4 share fewer; u99 matches
+    // best of all but is not in the input.
+    let related = related_of(&prompt, "ネットワークの遅延が大きい問題");
+    assert_eq!(related.len(), 3);
+    assert_eq!(related[0], "u2");
+    assert!(!related.iter().any(|uid| uid == "u99" || uid == "u5"));
+}
+
+#[test]
+fn related_ties_follow_input_order_and_zero_overlap_is_not_listed() {
+    let prompt = related_prompt();
+    // u2 and u10 share only "ネッ…"-style grams equally with this text; u2 is
+    // earlier in the input although "u10" sorts before "u2" as a string.
+    assert_eq!(related_of(&prompt, "ネットワーク"), ["u2", "u10"]);
+    assert!(related_of(&prompt, "無関係なxyz").is_empty());
+    assert!(related_of(&prompt, "あ").is_empty());
+}
+
+#[test]
+fn only_inferred_elements_get_related_and_input_uids_keep_input_order() {
+    let prompt = related_prompt();
+    let body = response(json!({
+        "b": {"text": "ネットワークの遅延", "basis": "stated", "grounds": ["u2"]},
+        "assumptions": [
+            {"on": "bd", "text": "遅延が大きいと困る", "basis": "inferred",
+             "injection": {"text": "ネットワークの話", "basis": "inferred"}},
+            {"on": "cd", "text": "ネットワークの遅延", "basis": "stated", "grounds": ["u3"],
+             "injection": {"text": "遅延が問題になる", "basis": "stated", "grounds": ["u3"]}},
+        ],
+    }));
+    let d = validate_cloud(&body, &prompt).unwrap().diagram;
+    assert_eq!(d.input_uids, ["u2", "u10", "u3", "u4", "u5"]);
+    assert!(d.b.related.is_empty());
+    assert!(d.d.related.is_empty() && d.d2.related.is_empty());
+    assert_eq!(
+        d.assumptions[0].related.first().map(String::as_str),
+        Some("u4")
+    );
+    assert_eq!(
+        d.assumptions[0]
+            .injection
+            .as_ref()
+            .unwrap()
+            .related
+            .first()
+            .map(String::as_str),
+        Some("u10")
+    );
+    assert!(d.assumptions[1].related.is_empty());
+    assert!(d.assumptions[1]
+        .injection
+        .as_ref()
+        .unwrap()
+        .related
+        .is_empty());
+    let json = serde_json::to_value(&d).unwrap();
+    assert!(json["b"].get("related").is_none() && json["b"].get("by").is_none());
+    assert_eq!(serde_json::from_value::<CloudDiagram>(json).unwrap(), d);
+}
+
+#[test]
+fn related_never_carries_utterance_text() {
+    let prompt = related_prompt();
+    let body = response(json!({}));
+    let json = serde_json::to_string(&validate_cloud(&body, &prompt).unwrap().diagram).unwrap();
+    assert!(!json.contains("遅延が大きい"));
+}
+
+fn editable() -> CloudDiagram {
+    let prompt = related_prompt();
+    let body = response(json!({
+        "a": {"text": "遅延が大きい", "basis": "inferred", "nids": ["p1"]},
+        "b": {"text": "ネットワークの遅延", "basis": "stated", "grounds": ["u2"]},
+        "assumptions": [
+            {"on": "bd", "text": "遅延が大きいと困る", "basis": "inferred",
+             "injection": {"text": "ネットワークの話", "basis": "inferred"}},
+            {"on": "cd", "text": "別の前提", "basis": "inferred"},
+        ],
+    }));
+    validate_cloud(&body, &prompt).unwrap().diagram
+}
+
+#[test]
+fn element_keys_parse_and_display_and_d_is_not_a_key() {
+    use std::str::FromStr;
+    for (text, key) in [
+        ("a", ElementKey::A),
+        ("c", ElementKey::C),
+        ("assumptions[3]", ElementKey::Assumption(3)),
+        ("assumptions[10].injection", ElementKey::Injection(10)),
+    ] {
+        assert_eq!(ElementKey::from_str(text), Ok(key));
+        assert_eq!(key.to_string(), text);
+    }
+    for text in [
+        "d",
+        "d2",
+        "",
+        "assumptions[]",
+        "assumptions[-1]",
+        "assumptions[1].x",
+        "assumptions[1",
+        "assumptions[99999999999999999999999]",
+    ] {
+        assert_eq!(ElementKey::from_str(text), Err(UnknownKey), "{text}");
+    }
+}
+
+#[test]
+fn grounding_makes_an_inferred_element_stated_by_the_user_and_keeps_nids_and_related() {
+    let mut d = editable();
+    let before = d.a.clone();
+    d.apply_edit(ElementKey::A, ElementOp::Ground { uid: "u3" })
+        .unwrap();
+    assert_eq!(d.a.basis, Basis::Stated);
+    assert_eq!(d.a.grounds, ["u3"]);
+    assert_eq!(d.a.by, Some(GroundedBy::User));
+    assert_eq!((&d.a.nids, &d.a.related), (&before.nids, &before.related));
+    assert_eq!(d.a.text, before.text);
+    assert_eq!(serde_json::to_value(&d.a).unwrap()["by"], "user");
+    // One uid per element: grounding again needs an unground first.
+    assert_eq!(
+        d.apply_edit(ElementKey::A, ElementOp::Ground { uid: "u2" }),
+        Err(EditRejection::NotApplicable)
+    );
+    assert_eq!(d.a.grounds, ["u3"]);
+}
+
+#[test]
+fn ungrounding_restores_the_form_before_grounding() {
+    let original = editable();
+    let mut d = original.clone();
+    for key in [
+        ElementKey::A,
+        ElementKey::C,
+        ElementKey::Assumption(0),
+        ElementKey::Injection(0),
+        ElementKey::Assumption(1),
+    ] {
+        d.apply_edit(key, ElementOp::Ground { uid: "u4" }).unwrap();
+        assert_ne!(d, original);
+        d.apply_edit(key, ElementOp::Unground).unwrap();
+        assert_eq!(d, original, "{key}");
+    }
+}
+
+#[test]
+fn model_stated_elements_cannot_be_grounded_or_ungrounded() {
+    let mut d = editable();
+    let original = d.clone();
+    assert_eq!(
+        d.apply_edit(ElementKey::B, ElementOp::Unground),
+        Err(EditRejection::NotApplicable)
+    );
+    assert_eq!(
+        d.apply_edit(ElementKey::B, ElementOp::Ground { uid: "u3" }),
+        Err(EditRejection::NotApplicable)
+    );
+    // An inferred element has nothing to remove.
+    assert_eq!(
+        d.apply_edit(ElementKey::A, ElementOp::Unground),
+        Err(EditRejection::NotApplicable)
+    );
+    assert_eq!(d, original);
+}
+
+#[test]
+fn grounding_rejects_a_uid_outside_the_input_and_a_missing_element() {
+    let mut d = editable();
+    let original = d.clone();
+    for uid in ["u99", "", "u1"] {
+        assert_eq!(
+            d.apply_edit(ElementKey::A, ElementOp::Ground { uid }),
+            Err(EditRejection::UnknownUid)
+        );
+    }
+    for key in [
+        ElementKey::Assumption(2),
+        ElementKey::Injection(1),
+        ElementKey::Injection(7),
+    ] {
+        assert_eq!(
+            d.apply_edit(key, ElementOp::Ground { uid: "u2" }),
+            Err(EditRejection::UnknownKey)
+        );
+    }
+    assert_eq!(d, original);
+}
+
+#[test]
+fn inferred_and_unknown_basis_elements_carry_no_grounds_so_ungrounding_restores_them() {
+    let prompt = related_prompt();
+    let body = response(json!({
+        "a": {"text": "遅延が大きい", "basis": "inferred", "grounds": ["u2"]},
+        "c": {"text": "ネットワーク", "basis": "???", "grounds": ["u3"]},
+        "assumptions": [{"on": "bd", "text": "前提", "basis": "inferred", "grounds": ["u4"],
+            "injection": {"text": "打ち手", "grounds": ["u5"]}}],
+    }));
+    let mut d = validate_cloud(&body, &prompt).unwrap().diagram;
+    assert!(d.a.grounds.is_empty() && d.c.grounds.is_empty());
+    assert!(d.assumptions[0].grounds.is_empty());
+    assert!(d.assumptions[0]
+        .injection
+        .as_ref()
+        .unwrap()
+        .grounds
+        .is_empty());
+    let original = d.clone();
+    for key in [
+        ElementKey::A,
+        ElementKey::C,
+        ElementKey::Assumption(0),
+        ElementKey::Injection(0),
+    ] {
+        d.apply_edit(key, ElementOp::Ground { uid: "u2" }).unwrap();
+        d.apply_edit(key, ElementOp::Unground).unwrap();
+    }
+    assert_eq!(d, original);
+}
+
+#[test]
+fn whitespace_does_not_change_the_overlap() {
+    let prompt = related_prompt();
+    // Without removing whitespace, "ネ ッ" style gaps would add or lose 2-grams.
+    let plain = related_of(&prompt, "ネットワークの遅延が大きい");
+    let spaced = related_of(&prompt, "ネ ット ワークの 遅延が 大きい");
+    assert_eq!(plain, spaced);
+    assert_eq!(bigrams("a b\u{3000}c"), bigrams("abc"));
+}

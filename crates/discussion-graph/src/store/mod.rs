@@ -11,7 +11,7 @@ use recorder_domain::{speaker_label, SessionId, TrackKind};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::json;
 
-pub use self::analyses::{NewAnalysis, StoredAnalysis};
+pub use self::analyses::{AnalysisEditError, NewAnalysis, StoredAnalysis};
 use self::records::{load_graph, read_utterances, revision, write_changes};
 use crate::{
     apply_patch_with_context, Graph, Op, PatchContext, PatchResult, PatchSource, Review, Utterance,
@@ -65,6 +65,15 @@ impl GraphStore {
         let mut conn = session_store::open_with_pragmas(path)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(include_str!("schema.sql"))?;
+        // A table made before `revision` existed (v0.15.0) is not recreated above.
+        let has_revision = tx
+            .prepare("SELECT 1 FROM pragma_table_info('graph_analyses') WHERE name = 'revision'")?
+            .exists([])?;
+        if !has_revision {
+            tx.execute_batch(
+                "ALTER TABLE graph_analyses ADD COLUMN revision INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
         tx.commit()?;
         Ok(Self { conn })
     }
