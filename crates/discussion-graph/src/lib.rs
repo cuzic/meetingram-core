@@ -11,7 +11,8 @@ pub use cloud::{
     build_conflict_cloud, build_conflict_cloud_default, conflict_candidates, conflict_subject,
     truncate_utf16, validate_cloud, AssumptionOn, Basis, CloudAnchor, CloudAssumption,
     CloudDiagram, CloudElement, CloudInputError, CloudInputStage, CloudParseError, CloudPrompt,
-    ConflictCandidate, ValidatedCloud, CLOUD_SYSTEM, CLOUD_TEXT_UNITS,
+    ConflictCandidate, EditRejection, ElementKey, ElementOp, GroundedBy, UnknownKey,
+    ValidatedCloud, CLOUD_SYSTEM, CLOUD_TEXT_UNITS,
 };
 pub use model::*;
 pub use patch::{

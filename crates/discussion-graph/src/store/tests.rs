@@ -769,3 +769,362 @@ fn opening_an_older_database_creates_the_analyses_table() {
         .save_analysis(sid, &cloud_analysis("i1:p1:p2", 1, "{}"))
         .unwrap();
 }
+
+mod edits {
+    use super::{AnalysisEditError as Edit, *};
+    use crate::{Basis, CloudDiagram, CloudElement, ElementKey, ElementOp, GroundedBy};
+
+    const SUBJECT: &str = "i1:p1:p2";
+
+    fn element(text: &str, basis: Basis) -> CloudElement {
+        CloudElement {
+            text: text.to_owned(),
+            basis,
+            grounds: if basis == Basis::Stated {
+                vec!["u1".to_owned()]
+            } else {
+                Vec::new()
+            },
+            nids: vec!["p1".to_owned()],
+            related: vec!["u2".to_owned()],
+            by: None,
+        }
+    }
+
+    fn diagram(tag: &str) -> CloudDiagram {
+        CloudDiagram {
+            a: element(&format!("目的{tag}"), Basis::Inferred),
+            b: element("要望一", Basis::Stated),
+            c: element("要望二", Basis::Inferred),
+            d: element("案一", Basis::Stated),
+            d2: element("案二", Basis::Stated),
+            assumptions: vec![crate::CloudAssumption {
+                on: crate::AssumptionOn::Bd,
+                text: "前提".to_owned(),
+                basis: Basis::Inferred,
+                grounds: Vec::new(),
+                nids: Vec::new(),
+                related: Vec::new(),
+                by: None,
+                injection: Some(element("打ち手", Basis::Inferred)),
+            }],
+            input_uids: ["u1", "u2", "u3"].map(str::to_owned).to_vec(),
+        }
+    }
+
+    fn save(graph: &mut GraphStore, sid: SessionId, tag: &str) -> String {
+        let body = serde_json::to_string(&diagram(tag)).unwrap();
+        graph
+            .save_analysis(sid, &cloud_analysis(SUBJECT, 1, &body))
+            .unwrap();
+        body
+    }
+
+    /// What a screen holds after reading the row.
+    fn read(graph: &GraphStore, sid: SessionId) -> StoredAnalysis {
+        graph
+            .analysis(sid, AnalysisKind::Cloud, SUBJECT)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn edit(
+        graph: &mut GraphStore,
+        sid: SessionId,
+        seen: &StoredAnalysis,
+        key: ElementKey,
+        op: ElementOp<'_>,
+    ) -> Result<u64, Edit> {
+        graph.apply_analysis_edit(
+            sid,
+            AnalysisKind::Cloud,
+            SUBJECT,
+            &seen.created_at,
+            seen.revision,
+            key,
+            op,
+        )
+    }
+
+    fn body(graph: &GraphStore, sid: SessionId) -> CloudDiagram {
+        serde_json::from_str(&read(graph, sid).body_json).unwrap()
+    }
+
+    #[test]
+    fn every_write_advances_the_revision_and_a_new_row_starts_at_zero() {
+        let (_dir, session, mut graph) = stores();
+        let sid = create_session(&session);
+        save(&mut graph, sid, "");
+        assert_eq!(read(&graph, sid).revision, 0);
+        save(&mut graph, sid, "");
+        assert_eq!(read(&graph, sid).revision, 1);
+        let seen = read(&graph, sid);
+        let next = edit(
+            &mut graph,
+            sid,
+            &seen,
+            ElementKey::A,
+            ElementOp::Ground { uid: "u3" },
+        )
+        .unwrap();
+        assert_eq!(next, 2);
+        assert_eq!(read(&graph, sid).revision, 2);
+        assert_eq!(read(&graph, sid).created_at, seen.created_at);
+        assert!(graph
+            .delete_analysis(sid, AnalysisKind::Cloud, SUBJECT)
+            .unwrap());
+        save(&mut graph, sid, "");
+        assert_eq!(read(&graph, sid).revision, 0);
+    }
+
+    #[test]
+    fn an_edit_applies_to_the_body_read_in_the_transaction() {
+        let (_dir, session, mut graph) = stores();
+        let sid = create_session(&session);
+        save(&mut graph, sid, "");
+        let seen = read(&graph, sid);
+        edit(
+            &mut graph,
+            sid,
+            &seen,
+            ElementKey::A,
+            ElementOp::Ground { uid: "u3" },
+        )
+        .unwrap();
+        let d = body(&graph, sid);
+        assert_eq!(d.a.basis, Basis::Stated);
+        assert_eq!(d.a.grounds, ["u3"]);
+        assert_eq!(d.a.by, Some(GroundedBy::User));
+        assert_eq!(
+            (&d.a.nids, &d.a.related),
+            (
+                &["p1"].map(str::to_owned).to_vec(),
+                &["u2"].map(str::to_owned).to_vec()
+            )
+        );
+        assert_eq!(d.c.basis, Basis::Inferred);
+    }
+
+    #[test]
+    fn a_second_edit_from_a_stale_screen_is_refused_and_does_not_erase_the_first() {
+        let (_dir, session, mut graph) = stores();
+        let sid = create_session(&session);
+        save(&mut graph, sid, "");
+        let stale = read(&graph, sid);
+        edit(
+            &mut graph,
+            sid,
+            &stale,
+            ElementKey::A,
+            ElementOp::Ground { uid: "u3" },
+        )
+        .unwrap();
+        let after_first = read(&graph, sid);
+        let refused = edit(
+            &mut graph,
+            sid,
+            &stale,
+            ElementKey::C,
+            ElementOp::Ground { uid: "u2" },
+        );
+        assert!(matches!(refused, Err(Edit::Stale)));
+        let now = read(&graph, sid);
+        assert_eq!(now, after_first);
+        assert_eq!(body(&graph, sid).a.grounds, ["u3"]);
+        assert_eq!(body(&graph, sid).c.basis, Basis::Inferred);
+        // The refreshed screen can edit.
+        edit(
+            &mut graph,
+            sid,
+            &now,
+            ElementKey::C,
+            ElementOp::Ground { uid: "u2" },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_stale_screen_cannot_edit_a_row_deleted_and_made_again() {
+        let (_dir, session, mut graph) = stores();
+        let sid = create_session(&session);
+        save(&mut graph, sid, "");
+        let stale = read(&graph, sid);
+        assert_eq!(stale.revision, 0);
+        graph
+            .delete_analysis(sid, AnalysisKind::Cloud, SUBJECT)
+            .unwrap();
+        // The row is made again with revision 0; only created_at tells it apart.
+        std::thread::sleep(Duration::from_millis(20));
+        save(&mut graph, sid, "新");
+        let fresh = read(&graph, sid);
+        assert_eq!((fresh.revision, stale.revision), (0, 0));
+        assert_ne!(fresh.created_at, stale.created_at);
+        let refused = edit(
+            &mut graph,
+            sid,
+            &stale,
+            ElementKey::A,
+            ElementOp::Ground { uid: "u3" },
+        );
+        assert!(matches!(refused, Err(Edit::Stale)));
+        assert_eq!(read(&graph, sid), fresh);
+    }
+
+    #[test]
+    fn a_missing_row_is_not_written() {
+        let (_dir, session, mut graph) = stores();
+        let sid = create_session(&session);
+        let seen = StoredAnalysis {
+            kind: AnalysisKind::Cloud,
+            subject: SUBJECT.to_owned(),
+            based_on_rev: 1,
+            body_json: String::new(),
+            provider_model: None,
+            dropped: 0,
+            downgraded: 0,
+            created_at: "x".to_owned(),
+            revision: 0,
+        };
+        let refused = edit(
+            &mut graph,
+            sid,
+            &seen,
+            ElementKey::A,
+            ElementOp::Ground { uid: "u1" },
+        );
+        assert!(matches!(refused, Err(Edit::Missing)));
+        assert!(graph.analyses(sid, AnalysisKind::Cloud).unwrap().is_empty());
+    }
+
+    #[test]
+    fn rejected_operations_change_nothing_and_say_why() {
+        let (_dir, session, mut graph) = stores();
+        let sid = create_session(&session);
+        let original = save(&mut graph, sid, "");
+        let seen = read(&graph, sid);
+        type Case<'a> = (ElementKey, ElementOp<'a>, fn(&Edit) -> bool);
+        let cases: [Case<'_>; 6] = [
+            (ElementKey::A, ElementOp::Ground { uid: "u99" }, |e| {
+                matches!(e, Edit::UnknownUid)
+            }),
+            (
+                ElementKey::Assumption(5),
+                ElementOp::Ground { uid: "u1" },
+                |e| matches!(e, Edit::UnknownKey),
+            ),
+            (ElementKey::Injection(5), ElementOp::Unground, |e| {
+                matches!(e, Edit::UnknownKey)
+            }),
+            // B was stated by the model.
+            (ElementKey::B, ElementOp::Ground { uid: "u2" }, |e| {
+                matches!(e, Edit::NotApplicable)
+            }),
+            (ElementKey::B, ElementOp::Unground, |e| {
+                matches!(e, Edit::NotApplicable)
+            }),
+            // C is inferred: nothing to remove.
+            (ElementKey::C, ElementOp::Unground, |e| {
+                matches!(e, Edit::NotApplicable)
+            }),
+        ];
+        for (key, op, expected) in cases {
+            let error = edit(&mut graph, sid, &seen, key, op).unwrap_err();
+            assert!(expected(&error), "{key}: {error:?}");
+            assert_eq!(read(&graph, sid), seen);
+            assert_eq!(read(&graph, sid).body_json, original);
+        }
+    }
+
+    #[test]
+    fn ungrounding_gives_back_the_body_before_grounding() {
+        let (_dir, session, mut graph) = stores();
+        let sid = create_session(&session);
+        let original = save(&mut graph, sid, "");
+        let mut seen = read(&graph, sid);
+        for key in [
+            ElementKey::A,
+            ElementKey::Assumption(0),
+            ElementKey::Injection(0),
+        ] {
+            edit(&mut graph, sid, &seen, key, ElementOp::Ground { uid: "u2" }).unwrap();
+            seen = read(&graph, sid);
+            edit(&mut graph, sid, &seen, key, ElementOp::Unground).unwrap();
+            seen = read(&graph, sid);
+        }
+        assert_eq!(seen.body_json, original);
+        assert_eq!(seen.revision, 6);
+    }
+
+    #[test]
+    fn making_the_cloud_again_drops_a_persons_grounds_and_advances_the_revision() {
+        let (_dir, session, mut graph) = stores();
+        let sid = create_session(&session);
+        save(&mut graph, sid, "");
+        let seen = read(&graph, sid);
+        edit(
+            &mut graph,
+            sid,
+            &seen,
+            ElementKey::A,
+            ElementOp::Ground { uid: "u3" },
+        )
+        .unwrap();
+        let edited = read(&graph, sid);
+        assert_eq!(edited.revision, 1);
+        save(&mut graph, sid, "");
+        let remade = read(&graph, sid);
+        assert_eq!(remade.revision, 2);
+        assert_eq!(body(&graph, sid).a.basis, Basis::Inferred);
+        assert_eq!(body(&graph, sid).a.by, None);
+        // The screen that grounded it cannot edit the new row.
+        let refused = edit(
+            &mut graph,
+            sid,
+            &edited,
+            ElementKey::C,
+            ElementOp::Ground { uid: "u1" },
+        );
+        assert!(matches!(refused, Err(Edit::Stale)));
+    }
+
+    #[test]
+    fn only_clouds_with_a_readable_body_can_be_edited() {
+        let (_dir, session, mut graph) = stores();
+        let sid = create_session(&session);
+        graph
+            .save_analysis(sid, &cloud_analysis(SUBJECT, 1, "{}"))
+            .unwrap();
+        let seen = read(&graph, sid);
+        let refused = edit(
+            &mut graph,
+            sid,
+            &seen,
+            ElementKey::A,
+            ElementOp::Ground { uid: "u1" },
+        );
+        assert!(matches!(refused, Err(Edit::InvalidBody)));
+        graph
+            .save_analysis(sid, &NewAnalysis::new(AnalysisKind::Crt, "t", 1, "{}"))
+            .unwrap();
+        let crt = graph
+            .analysis(sid, AnalysisKind::Crt, "t")
+            .unwrap()
+            .unwrap();
+        let refused = graph.apply_analysis_edit(
+            sid,
+            AnalysisKind::Crt,
+            "t",
+            &crt.created_at,
+            crt.revision,
+            ElementKey::A,
+            ElementOp::Unground,
+        );
+        assert!(matches!(refused, Err(Edit::UnsupportedKind)));
+    }
+
+    #[test]
+    fn the_operation_kind_is_all_that_is_loggable() {
+        assert_eq!(ElementOp::Ground { uid: "u1" }.kind(), "ground");
+        assert_eq!(ElementOp::Unground.kind(), "unground");
+    }
+}

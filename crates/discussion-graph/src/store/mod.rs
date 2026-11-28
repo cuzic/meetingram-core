@@ -11,7 +11,7 @@ use recorder_domain::{speaker_label, SessionId, TrackKind};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::json;
 
-pub use self::analyses::{NewAnalysis, StoredAnalysis};
+pub use self::analyses::{AnalysisEditError, NewAnalysis, StoredAnalysis};
 use self::records::{load_graph, read_utterances, revision, write_changes};
 use crate::{
     apply_patch_with_context, Graph, Op, PatchContext, PatchResult, PatchSource, Review, Utterance,

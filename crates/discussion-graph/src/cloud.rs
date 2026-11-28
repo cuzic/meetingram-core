@@ -64,6 +64,14 @@ impl AssumptionOn {
     }
 }
 
+/// Who made an element `stated`. Absent for the model's own output and for D and D2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GroundedBy {
+    /// A person attached an input utterance to an `inferred` element (ADR 0006 section 8).
+    User,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudElement {
     pub text: String,
@@ -74,6 +82,12 @@ pub struct CloudElement {
     /// Related graph nodes. They never make an element `stated`.
     #[serde(default)]
     pub nids: Vec<String>,
+    /// Up to three input utterances that may state an `inferred` element, best
+    /// overlap first. Kept after a person grounds the element.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<GroundedBy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +99,10 @@ pub struct CloudAssumption {
     pub grounds: Vec<String>,
     #[serde(default)]
     pub nids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<GroundedBy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub injection: Option<CloudElement>,
 }
@@ -98,6 +116,10 @@ pub struct CloudDiagram {
     pub d: CloudElement,
     pub d2: CloudElement,
     pub assumptions: Vec<CloudAssumption>,
+    /// Every utterance in the input, in input order. A person can ground an
+    /// element only with one of these. No utterance text is stored.
+    #[serde(default)]
+    pub input_uids: Vec<String>,
 }
 
 /// A validated cloud with the counts to store beside it.
@@ -291,6 +313,9 @@ pub struct CloudPrompt {
     pub allowed_uids: Vec<String>,
     /// Nodes in the input.
     pub allowed_nids: Vec<String>,
+    /// The utterances in the input as `(uid, text as shown to the model)`, in
+    /// input order. Used to pick `related`; never stored.
+    pub utterances: Vec<(String, String)>,
     pub stage: CloudInputStage,
 }
 
@@ -302,6 +327,12 @@ struct Reason<'a> {
     /// Further relations of the same node, in target order. On a first-level row
     /// they are second-level relations, dropped with the second level.
     also: Vec<(EdgeKind, &'a str)>,
+}
+
+struct Rendered {
+    user: String,
+    utterances: Vec<(String, String)>,
+    nids: BTreeSet<String>,
 }
 
 struct Material<'a> {
@@ -456,7 +487,18 @@ impl<'a> Material<'a> {
         found
     }
 
+    #[cfg(test)]
     fn render(&self, stage: CloudInputStage) -> (String, BTreeSet<String>, BTreeSet<String>) {
+        let rendered = self.render_input(stage);
+        let uids = rendered
+            .utterances
+            .into_iter()
+            .map(|(uid, _)| uid)
+            .collect();
+        (rendered.user, uids, rendered.nids)
+    }
+
+    fn render_input(&self, stage: CloudInputStage) -> Rendered {
         let one = stage >= CloudInputStage::OneUtterancePerNode;
         let cap = if stage >= CloudInputStage::ShortUtterances {
             100
@@ -532,17 +574,23 @@ impl<'a> Material<'a> {
         user.push_str("utterances\n");
         let mut ordered: Vec<_> = shown.values().copied().collect();
         ordered.sort_by_key(|u| (u.row_id, &u.uid));
+        let mut utterances = Vec::new();
         for utterance in &ordered {
+            let text = prefix(&utterance.text, cap);
             let line = json!({
                 "uid": utterance.uid,
                 "speaker_label": utterance.speaker_label,
-                "text": prefix(&utterance.text, cap),
+                "text": text,
             });
             user.push_str(&format!("{line}\n"));
+            utterances.push((utterance.uid.clone(), text.to_owned()));
         }
-        let uids = ordered.iter().map(|u| u.uid.clone()).collect();
         nids.extend(other_nids);
-        (user, uids, nids)
+        Rendered {
+            user,
+            utterances,
+            nids,
+        }
     }
 }
 
@@ -562,7 +610,11 @@ pub fn build_conflict_cloud(
     let material =
         Material::collect(graph, issue, positions).ok_or(CloudInputError::InvalidSubject)?;
     for stage in STAGES {
-        let (user, uids, nids) = material.render(stage);
+        let Rendered {
+            user,
+            utterances,
+            nids,
+        } = material.render_input(stage);
         if chars(CLOUD_SYSTEM) + chars(&user) > limit {
             continue;
         }
@@ -582,8 +634,14 @@ pub fn build_conflict_cloud(
             user,
             subject: conflict_subject(issue, positions[0], positions[1]),
             anchors,
-            allowed_uids: uids.into_iter().collect(),
+            allowed_uids: utterances
+                .iter()
+                .map(|(uid, _)| uid.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
             allowed_nids: nids.into_iter().collect(),
+            utterances,
             stage,
         });
     }
@@ -696,7 +754,42 @@ impl Checker<'_> {
             basis,
             grounds,
             nids,
+            related: Vec::new(),
+            by: None,
         })
+    }
+}
+
+/// Character 2-grams of the text without whitespace. No word segmentation.
+fn bigrams(text: &str) -> BTreeSet<(char, char)> {
+    let chars: Vec<char> = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+    chars.windows(2).map(|pair| (pair[0], pair[1])).collect()
+}
+
+const MAX_RELATED: usize = 3;
+
+/// Up to three input utterances sharing the most distinct character 2-grams
+/// with `text`, most first, ties in input order. Utterances sharing none are
+/// not listed. Only utterances in `input` can be returned.
+fn related_utterances(text: &str, input: &[(String, String)]) -> Vec<String> {
+    let wanted = bigrams(text);
+    let mut scored: Vec<(usize, usize)> = input
+        .iter()
+        .enumerate()
+        .map(|(index, (_, said))| (bigrams(said).intersection(&wanted).count(), index))
+        .filter(|(overlap, _)| *overlap > 0)
+        .collect();
+    scored.sort_by_key(|(overlap, index)| (Reverse(*overlap), *index));
+    scored
+        .into_iter()
+        .take(MAX_RELATED)
+        .map(|(_, index)| input[index].0.clone())
+        .collect()
+}
+
+fn attach_related(element: &mut CloudElement, input: &[(String, String)]) {
+    if element.basis == Basis::Inferred {
+        element.related = related_utterances(&element.text, input);
     }
 }
 
@@ -721,9 +814,9 @@ pub fn validate_cloud(
             .and_then(|value| checker.element(value, counts))
             .ok_or(CloudParseError::MissingElement)
     };
-    let a = required("a", &mut counts)?;
-    let b = required("b", &mut counts)?;
-    let c = required("c", &mut counts)?;
+    let mut a = required("a", &mut counts)?;
+    let mut b = required("b", &mut counts)?;
+    let mut c = required("c", &mut counts)?;
 
     let mut assumptions = Vec::new();
     let mut per_arrow = BTreeMap::<AssumptionOn, usize>::new();
@@ -769,6 +862,8 @@ pub fn validate_cloud(
             basis: element.basis,
             grounds: element.grounds,
             nids: element.nids,
+            related: Vec::new(),
+            by: None,
             injection,
         });
     }
@@ -787,10 +882,25 @@ pub fn validate_cloud(
             basis: Basis::Stated,
             grounds: anchor.grounds.clone(),
             nids: vec![anchor.nid.clone()],
+            related: Vec::new(),
+            by: None,
         }
     };
     let d = anchored("d", &prompt.anchors[0]);
     let d2 = anchored("d2", &prompt.anchors[1]);
+
+    // Related utterances come last, from the validated text (ADR 0006 section 8).
+    for element in [&mut a, &mut b, &mut c] {
+        attach_related(element, &prompt.utterances);
+    }
+    for assumption in &mut assumptions {
+        if assumption.basis == Basis::Inferred {
+            assumption.related = related_utterances(&assumption.text, &prompt.utterances);
+        }
+        if let Some(injection) = assumption.injection.as_mut() {
+            attach_related(injection, &prompt.utterances);
+        }
+    }
     Ok(ValidatedCloud {
         diagram: CloudDiagram {
             a,
@@ -799,8 +909,153 @@ pub fn validate_cloud(
             d,
             d2,
             assumptions,
+            input_uids: prompt
+                .utterances
+                .iter()
+                .map(|(uid, _)| uid.clone())
+                .collect(),
         },
         dropped: counts.dropped,
         downgraded: counts.downgraded,
     })
+}
+
+/// An element a person can ground (ADR 0006 section 8). `i` is the position in the
+/// saved `assumptions`; an operation never adds, removes or reorders elements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ElementKey {
+    A,
+    B,
+    C,
+    Assumption(usize),
+    Injection(usize),
+}
+
+/// The text is not an element key (D and D2 are not keys).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("not an element key")]
+pub struct UnknownKey;
+
+impl std::str::FromStr for ElementKey {
+    type Err = UnknownKey;
+
+    /// `a`, `b`, `c`, `assumptions[i]` or `assumptions[i].injection`.
+    fn from_str(text: &str) -> Result<Self, UnknownKey> {
+        match text {
+            "a" => return Ok(Self::A),
+            "b" => return Ok(Self::B),
+            "c" => return Ok(Self::C),
+            _ => {}
+        }
+        let rest = text.strip_prefix("assumptions[").ok_or(UnknownKey)?;
+        let (index, tail) = rest.split_once(']').ok_or(UnknownKey)?;
+        if index.is_empty() || !index.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(UnknownKey);
+        }
+        let index = index.parse().map_err(|_| UnknownKey)?;
+        match tail {
+            "" => Ok(Self::Assumption(index)),
+            ".injection" => Ok(Self::Injection(index)),
+            _ => Err(UnknownKey),
+        }
+    }
+}
+
+impl std::fmt::Display for ElementKey {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::A => out.write_str("a"),
+            Self::B => out.write_str("b"),
+            Self::C => out.write_str("c"),
+            Self::Assumption(index) => write!(out, "assumptions[{index}]"),
+            Self::Injection(index) => write!(out, "assumptions[{index}].injection"),
+        }
+    }
+}
+
+/// One operation on one element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ElementOp<'a> {
+    /// Make an `inferred` element `stated` with this input utterance, `by: user`.
+    Ground { uid: &'a str },
+    /// Undo a person's grounding: back to `inferred`, no grounds, no `by`.
+    Unground,
+}
+
+impl ElementOp<'_> {
+    /// The only thing to log about an operation: never the body or the uid.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Ground { .. } => "ground",
+            Self::Unground => "unground",
+        }
+    }
+}
+
+/// Why an operation was not applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum EditRejection {
+    #[error("the diagram has no such element")]
+    UnknownKey,
+    #[error("the utterance is not in the input of this diagram")]
+    UnknownUid,
+    #[error("the operation does not apply to this element")]
+    NotApplicable,
+}
+
+impl CloudDiagram {
+    /// Apply one operation to one element, or change nothing.
+    pub fn apply_edit(&mut self, key: ElementKey, op: ElementOp<'_>) -> Result<(), EditRejection> {
+        let (basis, grounds, by) = match key {
+            ElementKey::A => element_fields(&mut self.a),
+            ElementKey::B => element_fields(&mut self.b),
+            ElementKey::C => element_fields(&mut self.c),
+            ElementKey::Assumption(index) => {
+                let item = self
+                    .assumptions
+                    .get_mut(index)
+                    .ok_or(EditRejection::UnknownKey)?;
+                (&mut item.basis, &mut item.grounds, &mut item.by)
+            }
+            ElementKey::Injection(index) => {
+                let item = self
+                    .assumptions
+                    .get_mut(index)
+                    .and_then(|item| item.injection.as_mut())
+                    .ok_or(EditRejection::UnknownKey)?;
+                element_fields(item)
+            }
+        };
+        match op {
+            ElementOp::Ground { uid } => {
+                if !self.input_uids.iter().any(|known| known == uid) {
+                    return Err(EditRejection::UnknownUid);
+                }
+                if *basis != Basis::Inferred {
+                    return Err(EditRejection::NotApplicable);
+                }
+                *basis = Basis::Stated;
+                *grounds = vec![uid.to_owned()];
+                *by = Some(GroundedBy::User);
+            }
+            ElementOp::Unground => {
+                if *basis != Basis::Stated || *by != Some(GroundedBy::User) {
+                    return Err(EditRejection::NotApplicable);
+                }
+                *basis = Basis::Inferred;
+                grounds.clear();
+                *by = None;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn element_fields(
+    element: &mut CloudElement,
+) -> (&mut Basis, &mut Vec<String>, &mut Option<GroundedBy>) {
+    (&mut element.basis, &mut element.grounds, &mut element.by)
 }
