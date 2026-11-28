@@ -1142,3 +1142,13 @@ fn inferred_and_unknown_basis_elements_carry_no_grounds_so_ungrounding_restores_
     }
     assert_eq!(d, original);
 }
+
+#[test]
+fn whitespace_does_not_change_the_overlap() {
+    let prompt = related_prompt();
+    // Without removing whitespace, "ネ ッ" style gaps would add or lose 2-grams.
+    let plain = related_of(&prompt, "ネットワークの遅延が大きい");
+    let spaced = related_of(&prompt, "ネ ット ワークの 遅延が 大きい");
+    assert_eq!(plain, spaced);
+    assert_eq!(bigrams("a b\u{3000}c"), bigrams("abc"));
+}
