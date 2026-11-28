@@ -1128,3 +1128,59 @@ mod edits {
         assert_eq!(ElementOp::Unground.kind(), "unground");
     }
 }
+
+#[test]
+fn opening_a_v0_15_database_adds_the_revision_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sessions.sqlite");
+    let session = SessionStore::open(&path).unwrap();
+    let sid = create_session(&session);
+    let (old_schema, _) = include_str!("schema.sql")
+        .split_once("CREATE TABLE IF NOT EXISTS graph_analyses")
+        .unwrap();
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(old_schema).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE graph_analyses (
+            session_id TEXT NOT NULL,
+            kind TEXT NOT NULL CHECK (kind IN ('cloud', 'crt')),
+            subject TEXT NOT NULL,
+            based_on_rev INTEGER NOT NULL,
+            body_json TEXT NOT NULL,
+            provider_model TEXT,
+            dropped INTEGER NOT NULL,
+            downgraded INTEGER NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+            PRIMARY KEY (session_id, kind, subject)
+        )",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO graph_analyses (session_id, kind, subject, based_on_rev, body_json, dropped, downgraded)
+         VALUES (?1, 'cloud', 'i1:p1:p2', 1, '{}', 0, 0)",
+        [sid.to_string()],
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut graph = GraphStore::open(&path).unwrap();
+    let old = graph
+        .analysis(sid, AnalysisKind::Cloud, "i1:p1:p2")
+        .unwrap()
+        .unwrap();
+    assert_eq!(old.revision, 0);
+    graph
+        .save_analysis(sid, &cloud_analysis("i1:p1:p2", 2, "{}"))
+        .unwrap();
+    assert_eq!(
+        graph
+            .analysis(sid, AnalysisKind::Cloud, "i1:p1:p2")
+            .unwrap()
+            .unwrap()
+            .revision,
+        1
+    );
+    drop(graph);
+    // Opening again is a no-op.
+    GraphStore::open(&path).unwrap();
+}
