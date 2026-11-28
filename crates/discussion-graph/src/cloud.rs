@@ -739,7 +739,7 @@ impl Checker<'_> {
         if text.is_empty() {
             return None;
         }
-        let grounds = self.list(value.get("grounds"), &self.uids, counts);
+        let mut grounds = self.list(value.get("grounds"), &self.uids, counts);
         let nids = self.list(value.get("nids"), &self.nids, counts);
         let mut basis = match value.get("basis").and_then(Value::as_str) {
             Some("stated") => Basis::Stated,
@@ -748,6 +748,11 @@ impl Checker<'_> {
         if basis == Basis::Stated && grounds.is_empty() {
             basis = Basis::Inferred;
             counts.downgraded += 1;
+        }
+        if basis == Basis::Inferred {
+            // An inferred element has no grounds (ADR 0006 section 1), so that
+            // removing a person's grounding restores exactly this form.
+            grounds.clear();
         }
         Some(CloudElement {
             text: truncate_utf16(text, CLOUD_TEXT_UNITS).to_owned(),

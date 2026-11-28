@@ -1111,3 +1111,34 @@ fn grounding_rejects_a_uid_outside_the_input_and_a_missing_element() {
     }
     assert_eq!(d, original);
 }
+
+#[test]
+fn inferred_and_unknown_basis_elements_carry_no_grounds_so_ungrounding_restores_them() {
+    let prompt = related_prompt();
+    let body = response(json!({
+        "a": {"text": "遅延が大きい", "basis": "inferred", "grounds": ["u2"]},
+        "c": {"text": "ネットワーク", "basis": "???", "grounds": ["u3"]},
+        "assumptions": [{"on": "bd", "text": "前提", "basis": "inferred", "grounds": ["u4"],
+            "injection": {"text": "打ち手", "grounds": ["u5"]}}],
+    }));
+    let mut d = validate_cloud(&body, &prompt).unwrap().diagram;
+    assert!(d.a.grounds.is_empty() && d.c.grounds.is_empty());
+    assert!(d.assumptions[0].grounds.is_empty());
+    assert!(d.assumptions[0]
+        .injection
+        .as_ref()
+        .unwrap()
+        .grounds
+        .is_empty());
+    let original = d.clone();
+    for key in [
+        ElementKey::A,
+        ElementKey::C,
+        ElementKey::Assumption(0),
+        ElementKey::Injection(0),
+    ] {
+        d.apply_edit(key, ElementOp::Ground { uid: "u2" }).unwrap();
+        d.apply_edit(key, ElementOp::Unground).unwrap();
+    }
+    assert_eq!(d, original);
+}
